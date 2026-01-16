@@ -1,0 +1,10 @@
+ccxt
+google-generativeai
+python-dotenv
+requests
+pandas
+numpy
+schedule
+feedparser
+telethon
+google-genai

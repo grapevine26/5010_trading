@@ -1,0 +1,6 @@
+.env
+.venv
+.idea
+__pycache__
+anon_session.session
+*.csv
