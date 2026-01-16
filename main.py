@@ -17,6 +17,9 @@ class TradingBot:
         # 지도 데이터 상태
         self.cached_levels = {"support": 0, "resistance": 0, "gap": 0}
 
+        # [추가] 포지션 상태 추적 플래그 (직전 루프에 포지션이 있었는가?)
+        self.was_in_position = False
+
         # 스케줄러 초기화
         self.scheduler = BackgroundScheduler()
 
@@ -31,7 +34,7 @@ class TradingBot:
             # 지도 갱신 전 기존 주문 취소 (새로운 기준 적용을 위해)
             self.executor.cancel_all_orders()
 
-            # 데이터 수집
+            # 데이터 수집 (Raw Data 모드)
             df_1h = self.fetcher.fetch_ohlcv(timeframe='1h', limit=100)
             price_text = self.fetcher.get_price_text_for_clustering(df_1h, limit=100)
 
@@ -56,13 +59,12 @@ class TradingBot:
 
     def start_scheduler(self):
         """정해진 시간(0, 4, 8, 12, 16, 20시 정각)에 update_map 실행"""
-        # Cron 방식: 매일 지정된 시간 00분에 실행
         self.scheduler.add_job(
             self.update_map,
             'cron',
             hour='0,4,8,12,16,20',
             minute=0,
-            second=5,  # 캔들 마감 후 5초 뒤 실행 (데이터 안정성 확보)
+            second=5,
             id='map_updater'
         )
         self.scheduler.start()
@@ -70,35 +72,40 @@ class TradingBot:
 
     def run(self):
         try:
-            # ----------------------------------------------------
-            # 1. 프로그램 시작 직후 즉시 1회 실행
-            # ----------------------------------------------------
+            # 1. 시작 즉시 1회 실행
             print("🚀 First Run: Immediate Map Update...")
             self.update_map()
 
-            # ----------------------------------------------------
-            # 2. 스케줄러 가동 (다음 정각부터 작동)
-            # ----------------------------------------------------
+            # 2. 스케줄러 가동
             self.start_scheduler()
 
-            # ----------------------------------------------------
-            # 3. 무한 루프: 스나이핑 (매복 및 감시)
-            # ----------------------------------------------------
+            # 3. 무한 루프
             while True:
-                # [추가된 재시도 로직] 지지선이 0이면(실패 시) 1분 대기 후 재시도
+                # [재시도 로직] 지지선이 0이면(실패 시) 1분 대기 후 재시도
                 if self.cached_levels['support'] == 0:
                     print(f"\r⚠️ Invalid Map Data (Sup=0). Retrying in 60s... ({datetime.now().strftime('%H:%M:%S')})",
                           end="")
                     time.sleep(60)
                     print("\n🔄 Retrying Map Update...")
-                    self.update_map()  # 강제 재호출
+                    self.update_map()
                     continue
 
-                # --- 포지션 관리 (Safety Check) ---
+                # --- 포지션 확인 ---
                 position = self.executor.get_open_position()
 
+                # [핵심 추가] 포지션 종료 감지 및 청소 로직
+                # 포지션이 없고(None) + 방금 전까지는 있었고(True) -> "방금 막 익절/손절 됨"
+                if position is None and self.was_in_position:
+                    print("\n🧹 Position Closed detected! Cleaning up lingering orders...")
+                    self.executor.cancel_all_orders()  # 잔반(Stop Market) 처리
+                    self.was_in_position = False  # 상태 초기화
+                    print("✅ Cleanup Complete. Resuming Scan Mode.")
+
+                # --- 포지션 관리 모드 ---
                 if position:
-                    # 포지션이 있으면: 신규 진입 금지 & 안전장치 확인
+                    self.was_in_position = True  # "나 포지션 있어" 라고 깃발 꽂음
+
+                    # 신규 진입 금지 & 안전장치 확인
                     open_orders = self.executor.get_open_orders()
 
                     if len(open_orders) == 0:
@@ -116,7 +123,7 @@ class TradingBot:
                     time.sleep(3)
                     continue
 
-                # --- 매복 및 저격 (Ambush & Snipe) ---
+                    # --- 매복 및 저격 (Ambush & Snipe) ---
                 open_orders = self.executor.get_open_orders()
                 if len(open_orders) > 0:
                     print(f"\r🔭 Ambush set ({len(open_orders)} orders). Waiting for trigger...", end="")
@@ -124,8 +131,13 @@ class TradingBot:
                     continue
 
                 # 1분봉 현재가 확인
-                ticker = self.fetcher.exchange.fetch_ticker(Config.SYMBOL)
-                current_price = ticker['last']
+                try:
+                    ticker = self.fetcher.exchange.fetch_ticker(Config.SYMBOL)
+                    current_price = ticker['last']
+                except Exception as e:
+                    print(f"\r⚠️ Ticker Error: {e}", end="")
+                    time.sleep(3)
+                    continue
 
                 sup = self.cached_levels['support']
                 res = self.cached_levels['resistance']
@@ -134,25 +146,21 @@ class TradingBot:
                 dist_to_sup = (current_price - sup) / current_price
                 dist_to_res = (res - current_price) / current_price
 
-                # 가변형 저격 범위 (Adaptive Threshold)
+                # 가변형 저격 범위
                 current_gap = self.cached_levels.get('gap', 1.0)
                 ADAPTIVE_THRESHOLD = min(Config.SNIPE_THRESHOLD, current_gap / 3)
 
-                # [수정] 프론트 러닝 가격 계산
-                # 지지선 매수: 지지선 + 0.05% (남들보다 빨리 체결됨)
+                # 프론트 러닝 가격 계산
                 buy_price = sup * (1 + Config.FRONT_RUN_PCT)
-                # 저항선 매도: 저항선 - 0.05%
                 sell_price = res * (1 - Config.FRONT_RUN_PCT)
 
-                # [저격 로직 - 수정됨]
+                # [저격 로직]
                 if -0.001 < dist_to_sup < ADAPTIVE_THRESHOLD:
                     print(f"\n⚡ Target in Range! Placing Buy Ambush at {buy_price:.2f} (Front-Run)")
-                    # sup 대신 buy_price 사용
                     self.executor.place_limit_order("LONG", buy_price)
 
                 elif -0.001 < dist_to_res < ADAPTIVE_THRESHOLD:
                     print(f"\n⚡ Target in Range! Placing Sell Ambush at {sell_price:.2f} (Front-Run)")
-                    # res 대신 sell_price 사용
                     self.executor.place_limit_order("SHORT", sell_price)
 
                 else:

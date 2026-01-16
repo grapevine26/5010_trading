@@ -39,11 +39,32 @@ class OrderExecutor:
             return []
 
     def cancel_all_orders(self):
+        """
+        일반 주문(Limit)과 알고리즘 주문(Stop Market)을 모두 취소하는 'Total Clean-up'
+        """
+        # 1. 일반 대기 주문(Limit) 취소
         try:
             self.exchange.cancel_all_orders(Config.SYMBOL)
-            print("[Clean Up] All open orders canceled.")
-        except:
-            pass
+            print("✅ Normal Orders Canceled.")
+        except Exception as e:
+            print(f"⚠️ Normal Cancel Error: {e}")
+
+        # 2. [사용자 검증 완료] 알고리즘 주문(Stop Market) 일괄 취소
+        try:
+            # 심볼 포맷 변경 (BTC/USDT -> BTCUSDT)
+            market_id = Config.SYMBOL.replace('/', '')
+
+            # [수정됨] 사용자님이 확인해주신 메서드명 사용
+            response = self.exchange.fapiPrivateDeleteAlgoOpenOrders({'symbol': market_id})
+
+            print(f"✅ All Algo Orders (STOP MARKET) Cleared via Batch API.")
+
+        except Exception as e:
+            # "No order to cancel" 등의 메시지는 무시
+            if "No order" in str(e) or "code" in str(e):
+                pass
+            else:
+                print(f"⚠️ Algo Cancel Error: {e}")
 
     def calculate_quantity(self, entry_price):
         """자금 관리: 잔고 25% 투입"""
@@ -75,16 +96,10 @@ class OrderExecutor:
         except Exception as e:
             print(f"❌ Order Failed: {e}")
 
-        # executor.py 내부 수정
-
-    # [수정] gap_percent 인자 추가 (기본값 None)
     def place_tp_sl(self, side, entry_price, amount, gap_percent=None):
         """
         동적 TP/SL 설정
-        - gap_percent가 있으면: 박스권 크기에 비례해 TP 상향 (최대 갭의 25%)
-        - gap_percent가 없으면: 기본 0.22% 적용
         """
-
         # 1. 목표 수익률(ROI) 계산
         base_roi = Config.TARGET_ROI  # 0.0022 (0.22%)
 
@@ -93,8 +108,7 @@ class OrderExecutor:
             # 박스권의 25%를 목표로 하되, 최소 0.22%는 보장
             dynamic_roi = (gap_percent / 100) * 0.25
             final_roi = max(base_roi, dynamic_roi)
-
-            # 안전장치: 너무 욕심부리지 않게 최대 1.0%로 제한 (50배면 50% 수익)
+            # 안전장치: 최대 1.0% 제한
             final_roi = min(final_roi, 0.01)
 
         print(f"💰 Dynamic TP Logic: Box Gap {gap_percent:.2f}% -> Target ROI {final_roi * 100:.2f}%")
@@ -109,7 +123,7 @@ class OrderExecutor:
             sl_price = entry_price * (1 + Config.STOP_LOSS)
             tp_side, sl_side = 'buy', 'buy'
 
-        # 3. 주문 전송 (기존과 동일)
+        # 3. 주문 전송
         try:
             if side == "LONG":
                 self.exchange.create_limit_sell_order(Config.SYMBOL, amount, tp_price, {'reduceOnly': True})
