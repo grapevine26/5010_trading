@@ -8,3 +8,8 @@ schedule
 feedparser
 telethon
 google-genai
+apscheduler
+python-binance
+sqlalchemy
+pymysql
+cryptography
